@@ -141,7 +141,7 @@ class Voxelization(nn.Module):
         else:
             max_voxels = self.max_voxels[1]
 
-        return voxelization(
+        out = voxelization(
             input,
             self.voxel_size,
             self.point_cloud_range,
@@ -149,6 +149,26 @@ class Voxelization(nn.Module):
             max_voxels,
             self.deterministic,
         )
+        # TESIS (spark-gb10, 25/11/2026): contador opcional para MEDIR si el tope de voxeles (90.000 en modo
+        # entrenamiento, 120.000 en evaluacion) llega a recortar alguna nube. Solo con TESIS_CUENTA_VOXELES=<csv>;
+        # no cambia nada de la salida. Misma aritmetica que el nucleo CUDA: floor((p - min) / tamano) en float32 y
+        # rejilla round((max - min) / tamano).
+        cuenta = __import__('os').environ.get('TESIS_CUENTA_VOXELES')
+        if cuenta:
+            with torch.no_grad():
+                r = torch.tensor(self.point_cloud_range, dtype=torch.float32, device=input.device)
+                v = torch.tensor(self.voxel_size, dtype=torch.float32, device=input.device)
+                rejilla = torch.round((r[3:] - r[:3]) / v).long()
+                c = torch.floor((input[:, :3].float() - r[:3]) / v).long()
+                dentro = ((c >= 0) & (c < rejilla)).all(dim=1)
+                c = c[dentro]
+                clave = (c[:, 2] * rejilla[1] + c[:, 1]) * rejilla[0] + c[:, 0]
+                _, n_por_voxel = torch.unique(clave, return_counts=True)
+                perdidos = int((n_por_voxel - self.max_num_points).clamp(min=0).sum())
+                with open(cuenta, 'a') as f:
+                    f.write(f"{int(self.training)},{max_voxels},{input.shape[0]},{int(dentro.sum())},"
+                            f"{int(n_por_voxel.numel())},{int(out[1].shape[0])},{perdidos}\n")
+        return out
 
     def __repr__(self):
         tmpstr = self.__class__.__name__ + '('

@@ -40,7 +40,8 @@ class WarmupCosLR(_LRScheduler):
             for group, init_lr in zip(optimizer.param_groups, init_lrs):
                 group.setdefault("initial_lr", init_lr)
         
-        super(WarmupCosLR, self).__init__(optimizer, last_epoch, verbose)
+        # TESIS (spark-gb10): torch 2.11 quito el argumento verbose de LRScheduler (solo imprimia mensajes)
+        super(WarmupCosLR, self).__init__(optimizer, last_epoch)
 
     def state_dict(self):
         """Returns the state of the scheduler as a :class:`dict`.

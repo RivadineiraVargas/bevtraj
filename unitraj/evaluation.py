@@ -1,7 +1,8 @@
 import pytorch_lightning as pl
 import torch
 
-torch.set_float32_matmul_precision('medium')
+# TESIS (spark-gb10): igual que en train.py (TESIS_MATMUL_PRECISION; por defecto 'medium', la de siempre).
+torch.set_float32_matmul_precision(__import__('os').environ.get('TESIS_MATMUL_PRECISION', 'medium'))
 from pytorch_lightning.loggers import WandbLogger
 from torch.utils.data import DataLoader
 from models import build_model

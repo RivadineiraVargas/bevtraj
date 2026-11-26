@@ -1,7 +1,11 @@
 import pytorch_lightning as pl
 import torch
 
-torch.set_float32_matmul_precision('medium')
+# TESIS (spark-gb10): precision de las multiplicaciones de matrices configurable por entorno (TESIS_MATMUL_PRECISION); por
+# defecto la de siempre ('medium': TF32 en cuBLAS). No es un arreglo: el acceso ilegal intermitente que se vio en la GB10
+# el 25/11 no era TF32 sino el merge_sort de spconv, y se evita con SPCONV_DO_SORT=0 en el contenedor, con TF32 activado
+# (tesis_lidar/checks/spark_estabilidad/). La variable sirve para medir el efecto de la precision.
+torch.set_float32_matmul_precision(__import__('os').environ.get('TESIS_MATMUL_PRECISION', 'medium'))
 from pytorch_lightning.loggers import WandbLogger
 from torch.utils.data import DataLoader
 from models import build_model
@@ -120,14 +124,45 @@ def train(cfg):
         val_set, batch_size=eval_batch_size, num_workers=cfg.load_num_workers, shuffle=False, drop_last=False,
         collate_fn=train_set.collate_fn)
 
+    # TESIS (spark-gb10): con UNA sola GPU, DDP solo anade coste en cada iteracion (busqueda de parametros sin usar,
+    # cubos de gradientes, difusion de buffers), todo identidad con un unico proceso. `estrategia: un_dispositivo`
+    # usa un solo dispositivo con el MISMO DistributedSampler que Lightning construye con DDP (num_replicas=1, rank 0,
+    # semilla PL_GLOBAL_SEED, rebarajado con set_epoch en cada epoca): mismo orden de muestras, que RegistraOrden deja
+    # comprobado. Por defecto, la estrategia de siempre.
+    estrategia = cfg.method.get('estrategia', 'ddp_find_unused_parameters_true')
+    extra_trainer = {}
+    # TESIS (spark-gb10): perfil detallado solo bajo demanda (TESIS_PERFILADOR=pytorch); por defecto el de siempre.
+    perfilador = 'simple'
+    if os.environ.get('TESIS_PERFILADOR') == 'pytorch':
+        from pytorch_lightning.profilers import PyTorchProfiler
+        perfilador = PyTorchProfiler(
+            dirpath=os.environ.get('TESIS_PERFIL_DIR', '.'), filename='perfil_pytorch', export_to_chrome=False,
+            sort_by_key='cuda_time_total', row_limit=60,
+            schedule=torch.profiler.schedule(wait=10, warmup=5, active=20, repeat=1))
+        print("[train] perfilador PyTorch: 10 pasos de espera, 5 de calentamiento, 20 medidos")
+    if estrategia == 'un_dispositivo':
+        from torch.utils.data.distributed import DistributedSampler
+        assert len(cfg.devices) == 1, "un_dispositivo exige una sola GPU"
+        muestreador = DistributedSampler(train_set, num_replicas=1, rank=0,
+                                         shuffle=cfg.method.get('shuffle_train', True),
+                                         seed=int(os.environ.get('PL_GLOBAL_SEED', 0)), drop_last=False)
+        train_loader = DataLoader(
+            train_set, batch_size=train_batch_size, num_workers=cfg.load_num_workers, drop_last=False,
+            sampler=muestreador, collate_fn=train_set.collate_fn)
+        estrategia = 'auto'
+        extra_trainer['use_distributed_sampler'] = False
+        print(f"[train] estrategia un_dispositivo: DistributedSampler(num_replicas=1, rank=0, "
+              f"semilla {muestreador.seed}, shuffle {muestreador.shuffle})")
+
     trainer = pl.Trainer(
         max_epochs=cfg.method.max_epochs,
         logger=WandbLogger(project="unitraj", name=cfg.exp_name, id=cfg.exp_name),
         devices=cfg.devices,
         gradient_clip_val=cfg.method.grad_clip_norm,
         accelerator="gpu",
-        profiler="simple",
-        strategy="ddp_find_unused_parameters_true",
+        profiler=perfilador,
+        strategy=estrategia,
+        **extra_trainer,
         callbacks=call_backs,
         check_val_every_n_epoch=cfg.method.get('check_val_every_n_epoch', 1),
         accumulate_grad_batches=cfg.method.get('accumulate_grad_batches', 1),
