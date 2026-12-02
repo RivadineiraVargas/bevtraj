@@ -71,7 +71,7 @@ MODEL:
                 max_num_points: 10
                 point_cloud_range: *point_cloud_range
                 voxel_size: [0.1, 0.1, 0.2]
-                max_voxels: [90000, 120000]
+                max_voxels: [120000, 120000]   # TESIS: enmienda del tope (25/11 y 02/12), igual en todos los brazos de E1 y E2
                 voxelize_reduce: true
         encoders:
             lidar:
