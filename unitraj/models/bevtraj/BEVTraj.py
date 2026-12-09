@@ -79,6 +79,28 @@ class BEVTraj(BaseModel):
             from collections import deque
             self._bev_buffer = deque(maxlen=16)
             print("[Z] BRAZO Z ACTIVO: el BEV se sustituye por el de otra escena")
+        # TESIS (09/12/2026, lineas 2 y 3 de tesis_lidar/docs/PREREGISTRO_USO_DE_LA_ESCENA_2026-12-09.md, §3.2): mezcla de
+        # escenas SOLO al entrenar. Con probabilidad mezcla_bev_p por muestra, el decoder recibe el BEV de otra muestra de
+        # OTRA escena (busqueda en los ultimos BEV de entrenamiento, guardados con su escena). p = 0,5 es la regularizacion
+        # (C_mix) y p = 1 el suelo «solo historias» con las entradas de C (Z_C). Frente a shuffle_bev (el brazo Z antiguo),
+        # que tambien mezclaba al EVALUAR (la evaluacion oficial dejaba de valer) y podia tomar un donante de la misma
+        # escena: aqui la evaluacion ve siempre su BEV y el donante nunca es de la misma escena. Generador propio,
+        # random.Random(torch.initial_seed()), para no alterar los demas flujos aleatorios. Con aislar_rng_encoder (los
+        # configs congelados) esa semilla es la sub-semilla del decoder (torch.manual_seed de mas arriba), no la de set_seed:
+        # determinista y distinta por semilla. Al reanudar, el generador vuelve a empezar y el buffer se vacia: las decisiones
+        # (Bernoulli independientes del dato) no sesgan, pero la corrida deja de ser bit a bit la de sin cortes. Apagado por
+        # defecto: ningun config anterior cambia, y no crea pesos ni consume la semilla de torch (mismo decoder inicial).
+        self.mezcla_bev_p = float(self.config.get('mezcla_bev_p', 0.0))
+        if self.mezcla_bev_p > 0:
+            if self.shuffle_bev or not 0 < self.mezcla_bev_p <= 1:
+                raise ValueError(f"mezcla_bev_p={self.mezcla_bev_p}: va en (0, 1] y no se combina con shuffle_bev")
+            import random
+            from collections import deque
+            self._mezcla_buf = deque(maxlen=16)
+            self._mezcla_rng = random.Random(int(torch.initial_seed()))
+            self._mezcla_cuenta = {'muestras': 0, 'mezcladas': 0, 'misma_escena': 0, 'sin_donante': 0}
+            print(f"[MEZCLA] mezcla de escenas al entrenar: mezcla_bev_p={self.mezcla_bev_p} "
+                  f"(generador propio, semilla {int(torch.initial_seed())})")
         if self.freeze_sensor_encoder:
             for p_ in self.sensor_encoder.parameters():
                 p_.requires_grad = False
@@ -119,6 +141,42 @@ class BEVTraj(BaseModel):
             return otro.to(bev.device).expand_as(bev) if otro.shape != bev.shape else otro.to(bev.device)
         self._bev_buffer.append(bev.detach())
         return bev          # solo el primer paso, con el buffer vacio
+
+    def _mezclar_bev(self, bev, ids):
+        """TESIS (09/12/2026): ver __init__ (mezcla_bev_p). ids = scenario_id de cada muestra («escena_agente_token»).
+        Por muestra: con probabilidad p, el BEV de una muestra anterior de OTRA escena; despues la propia entra en la
+        busqueda. Si no hay donante de otra escena (solo al empezar), se queda con el suyo y se cuenta. Desprendido del
+        grafo: con el encoder congelado no cambia nada."""
+        partes = []
+        for b in range(bev.shape[0]):
+            escena = str(ids[b]).split('_')[0]
+            propia = bev[b:b + 1]
+            self._mezcla_cuenta['muestras'] += 1
+            if self._mezcla_rng.random() < self.mezcla_bev_p:
+                otros = [x for x in self._mezcla_buf if x[1] != escena]
+                if otros:
+                    donante, esc_d = self._mezcla_rng.choice(otros)
+                    self._mezcla_cuenta['mezcladas'] += 1
+                    self._mezcla_cuenta['misma_escena'] += int(esc_d == escena)
+                    partes.append(donante.to(bev.device))
+                else:
+                    self._mezcla_cuenta['sin_donante'] += 1
+                    partes.append(propia)
+            else:
+                partes.append(propia)
+            self._mezcla_buf.append((propia.detach(), escena))
+        return torch.cat(partes, 0)
+
+    def on_train_epoch_end(self):
+        # TESIS (09/12/2026): control de manipulacion de la mezcla, por epoca (§3.3: fraccion mezclada = p +- 0,01; donantes
+        # de la misma escena <= 1 %, que por construccion son 0)
+        if self.mezcla_bev_p > 0:
+            c = self._mezcla_cuenta
+            n = max(c['muestras'], 1)
+            print(f"[MEZCLA] epoca {int(self.current_epoch)}: {c['mezcladas']} de {c['muestras']} muestras con el BEV de otra "
+                  f"escena ({c['mezcladas'] / n:.4f}); donantes de la misma escena {c['misma_escena']}; sin donante "
+                  f"{c['sin_donante']}", flush=True)
+            self._mezcla_cuenta = {k: 0 for k in c}
 
     def train(self, mode=True):
         """TESIS: con el encoder congelado, mantenerlo en eval SIEMPRE.
@@ -165,6 +223,8 @@ class BEVTraj(BaseModel):
         bev_feature = self.sensor_encoder.get_bev_feature(sensor_data['batch_input_dict'], sensor_data['data_samples'])
         if self.shuffle_bev:
             bev_feature = self._barajar_bev(bev_feature)
+        elif self.training and self.mezcla_bev_p > 0:
+            bev_feature = self._mezclar_bev(bev_feature, traj_data['scenario_id'])
         agent_feature, dense_future_feature, dense_future_pred, dense_future_goal = self.scene_context_encoder(
             traj_data, pre_encoder_emb, bev_feature, ego_dynamics
         )
