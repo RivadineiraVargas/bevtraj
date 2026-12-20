@@ -14,7 +14,14 @@ def backward(values, valid):
     return result, available
 
 
-def repair(past):
+def repair(past, mode='completo'):
+    if mode == 'minimo':
+        # El conversor ya guardó (p[t] - p[t-1]) / 0.1 en t-1.
+        past[..., -1, 7:9] = 0
+        if past.shape[-2] >= 2:
+            valid = (past[..., -2:, -1] > 0).all(axis=-1)
+            past[..., -1, 7:9] = np.where(valid[..., None], past[..., -2, 7:9], 0)
+        return
     # TESIS: incluso un cero del conversor puede revelar una desaparición futura.
     # Reemplazar toda la serie antes de extraer centros y rotar a coordenadas locales.
     past[..., 7:9], _ = backward(past[..., :2], past[..., -1] > 0)
