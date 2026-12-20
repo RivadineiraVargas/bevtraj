@@ -33,6 +33,12 @@ class BaseDataset(Dataset):
         self.data_chunk_size = 1
         self.load_data()
 
+    def _history_mode(self):
+        mode = self.config.get('causal_history_mode', 'completo')
+        if mode not in ('completo', 'minimo'):
+            raise ValueError(f'causal_history_mode inválido: {mode!r}')
+        return mode
+
     def _history_cache_path(self, data_path):
         path = os.path.join(data_path, f'cache_{self.config.model_name}')
         # TESIS: una caché anticipada parece válida por su forma. Separar también
@@ -41,6 +47,9 @@ class BaseDataset(Dataset):
             ignored = {'use_cache', 'overwrite_cache', 'store_data_in_memory',
                        'load_num_workers', 'max_data_num', 'val_subset_num',
                        'data_subset_seed', 'claves_permitidas'}
+            # Conservar la ruta previa para completo, incluso si se declara explícitamente.
+            if self._history_mode() == 'completo':
+                ignored.add('causal_history_mode')
             params = sorted((k, str(v)) for k, v in self.config.items() if k not in ignored)
             digest = hashlib.sha256(json.dumps(params).encode()).hexdigest()[:16]
             path += f'_causal_nusc_v1_{digest}'
@@ -428,7 +437,7 @@ class BaseDataset(Dataset):
             # TESIS: corregir también center_objects_world sin tocar las etiquetas.
             if self.config.get('causal_history', False):
                 obj_trajs_full = obj_trajs_full.copy()
-                causal_history.repair(obj_trajs_full[:, :current_time_index + 1])
+                causal_history.repair(obj_trajs_full[:, :current_time_index + 1], self._history_mode())
             obj_trajs_past = obj_trajs_full[:, :current_time_index + 1]
             obj_trajs_future = obj_trajs_full[:, current_time_index + 1:]
 
@@ -700,7 +709,7 @@ class BaseDataset(Dataset):
 
         vel = obj_trajs[:, :, :, 7:9]
         # TESIS: conservar exactamente la aritmética histórica cuando se desactiva.
-        if self.config.get('causal_history', False):
+        if self.config.get('causal_history', False) and self._history_mode() == 'completo':
             acce = causal_history.acceleration(obj_trajs)
         else:
             vel_pre = np.roll(vel, shift=1, axis=2)
