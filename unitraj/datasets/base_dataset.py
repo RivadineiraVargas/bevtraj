@@ -13,7 +13,7 @@ from md_scenarionet.common_utils import read_scenario, read_dataset_summary
 from torch.utils.data import Dataset
 from tqdm import tqdm
 
-from unitraj.datasets import common_utils
+from unitraj.datasets import common_utils, causal_history
 from unitraj.datasets.common_utils import get_polyline_dir, find_true_segments, generate_mask, is_ddp, \
     get_kalman_difficulty, get_trajectory_type, interpolate_polyline
 from unitraj.datasets.types import object_type, polyline_type
@@ -33,6 +33,28 @@ class BaseDataset(Dataset):
         self.data_chunk_size = 1
         self.load_data()
 
+    def _history_cache_path(self, data_path):
+        path = os.path.join(data_path, f'cache_{self.config.model_name}')
+        # TESIS: una caché anticipada parece válida por su forma. Separar también
+        # máscaras y parámetros de selección que cambian los ejemplos guardados.
+        if self.config.get('causal_history', False):
+            ignored = {'use_cache', 'overwrite_cache', 'store_data_in_memory',
+                       'load_num_workers', 'max_data_num', 'val_subset_num',
+                       'data_subset_seed', 'claves_permitidas'}
+            params = sorted((k, str(v)) for k, v in self.config.items() if k not in ignored)
+            digest = hashlib.sha256(json.dumps(params).encode()).hexdigest()[:16]
+            path += f'_causal_nusc_v1_{digest}'
+        return path
+
+    def _history_index(self, samples):
+        # TESIS: sin identidad por muestra un índice renombrado podría colar
+        # historias antiguas. E2 solo necesita leer los IDs de la caché nueva.
+        if not self.config.get('causal_history', False):
+            return {}
+        sample, = samples
+        return dict(history_cache=os.path.basename(self.cache_path),
+                    identity=(str(sample['scenario_id']), str(sample['center_objects_id'])))
+
     def load_data(self):
         self.data_loaded = {}
         if self.is_validation:
@@ -42,7 +64,7 @@ class BaseDataset(Dataset):
 
         for cnt, data_path in enumerate(self.data_path):
             dataset_name = data_path.split('/')[-1]
-            self.cache_path = os.path.join(data_path, f'cache_{self.config.model_name}')
+            self.cache_path = self._history_cache_path(data_path)
 
             data_usage_this_dataset = self.config['max_data_num'][cnt]
             data_usage_this_dataset = int(data_usage_this_dataset / self.data_chunk_size)
@@ -131,6 +153,9 @@ class BaseDataset(Dataset):
                 output = self.postprocess(output)
 
             except Exception as e:
+                # TESIS: omitir una escena en silencio cambiaría la población causal.
+                if self.config.get('causal_history', False):
+                    raise
                 print('Error: {} in {}'.format(e, file_name))
                 output = None
 
@@ -145,7 +170,7 @@ class BaseDataset(Dataset):
                 with open(save_path, 'wb') as f:
                     pickle.dump(to_save, f)
                 save_cnt += 1
-                file_info = {}
+                file_info = self._history_index(to_save)
                 kalman_difficulty = np.stack([x['kalman_difficulty'] for x in to_save])
                 file_info['kalman_difficulty'] = kalman_difficulty
                 file_info['sample_num'] = len(to_save)
@@ -158,7 +183,7 @@ class BaseDataset(Dataset):
         if len(output_buffer) > 0:
             with open(save_path, 'wb') as f:
                 pickle.dump(output_buffer, f)
-            file_info = {}
+            file_info = self._history_index(output_buffer)
             kalman_difficulty = np.stack([x['kalman_difficulty'] for x in output_buffer])
             file_info['kalman_difficulty'] = kalman_difficulty
             file_info['sample_num'] = len(output_buffer)
@@ -170,6 +195,10 @@ class BaseDataset(Dataset):
 
         traffic_lights = scenario['dynamic_map_states']
         tracks = scenario['tracks']
+        # TESIS: el conversor enumera un set de toda la escena. Una aparición
+        # futura podía desempatar vecinos equidistantes o ausentes en otro orden.
+        if self.config.get('causal_history', False):
+            tracks = dict(sorted(tracks.items()))
         map_feat = scenario['map_features']
         
         track_length = scenario['length']
@@ -177,6 +206,15 @@ class BaseDataset(Dataset):
         future_length = self.config['future_len']
         total_steps = past_length + future_length
         trajectory_sample_interval = self.config['trajectory_sample_interval']
+        # TESIS: un corte interpolado podría incorporar el keyframe siguiente.
+        # Prediction tiene 60 pasos futuros y relleno izquierdo en escenas cortas.
+        if self.config.get('causal_history', False) and (
+                scenario['metadata']['dataset'] != 'nuscenes' or
+                self.config['multisample_per_scene'] or trajectory_sample_interval != 1 or
+                (past_length, future_length) != (21, 60) or
+                track_length not in (66, 71, 76, 81) or
+                not np.allclose(np.diff(scenario['metadata']['ts']), 0.1)):
+            raise ValueError('Se requiere nuScenes Prediction 2 s + 6 s a 10 Hz')
         frequency_mask = generate_mask(past_length - 1, total_steps, trajectory_sample_interval)
         
         if self.config['multisample_per_scene']: 
@@ -387,6 +425,10 @@ class BaseDataset(Dataset):
             track_index_to_predict = np.array(info['tracks_to_predict']['track_index'])
             obj_types = np.array(track_infos['object_type'])
             obj_trajs_full = track_infos['trajs']  # (num_objects, num_timestamp, 10)
+            # TESIS: corregir también center_objects_world sin tocar las etiquetas.
+            if self.config.get('causal_history', False):
+                obj_trajs_full = obj_trajs_full.copy()
+                causal_history.repair(obj_trajs_full[:, :current_time_index + 1])
             obj_trajs_past = obj_trajs_full[:, :current_time_index + 1]
             obj_trajs_future = obj_trajs_full[:, current_time_index + 1:]
 
@@ -463,8 +505,12 @@ class BaseDataset(Dataset):
             # masking out unused attributes to Zero
             masked_attributes = self.config['masked_attributes']
             if 'z_axis' in masked_attributes:
-                ret_dict['obj_trajs'][..., 2] = 0
                 ret_dict['map_polylines'][..., 2] = 0
+            # TESIS: solo el protocolo histórico reproduce los índices antiguos.
+            if self.config.get('causal_history', False):
+                masked_attributes = ()
+            if 'z_axis' in masked_attributes:
+                ret_dict['obj_trajs'][..., 2] = 0
             if 'size' in masked_attributes:
                 ret_dict['obj_trajs'][..., 3:6] = 0
             if 'velocity' in masked_attributes:
@@ -544,6 +590,27 @@ class BaseDataset(Dataset):
 
         return self._submuestra(data_loaded, data_usage)
 
+    def _causal_subset(self, file_list, manifest):
+        def identity(path):
+            with open(path, 'rb') as stream:
+                sample, = pickle.load(stream)
+            return str(sample['scenario_id']), str(sample['center_objects_id'])
+
+        keys = sorted(manifest['claves'])
+        if hashlib.md5("\n".join(keys).encode()).hexdigest() != manifest['md5_claves']:
+            raise ValueError('Manifiesto E2 alterado')
+        wanted = {identity(k) for k in keys}
+        selected = {}
+        for path, info in file_list.items():
+            key = info['identity']
+            if key in wanted:
+                if key in selected:
+                    raise ValueError(f'Identidad duplicada en E2: {key}')
+                selected[key] = path
+        if len(wanted) != len(keys) or selected.keys() != wanted:
+            raise ValueError('Población causal distinta de E2')
+        return {path: file_list[path] for path in selected.values()}
+
     def _submuestra(self, file_list, data_usage):
         """Subconjunto de entrenamiento DETERMINISTA e independiente de la semilla.
 
@@ -560,6 +627,13 @@ class BaseDataset(Dataset):
         alterar la mezcla que el DataLoader recibe.
         """
         claves = sorted(file_list.keys())
+        # TESIS: el índice contiene rutas completas. Una copia del índice antiguo
+        # podría apuntar a datos anticipados aun dentro del directorio nuevo.
+        if self.config.get('causal_history', False):
+            if any(os.path.dirname(k) != self.cache_path or
+                   file_list[k].get('history_cache') != os.path.basename(self.cache_path)
+                   for k in claves):
+                raise ValueError('Índice ajeno a la caché causal')
         # TESIS (E2 de C2, pocas etiquetas, 17/11/2026): filtro de escenas. `claves_permitidas` apunta a un JSON con las
         # claves de la cache que son de las escenas elegidas (regla md5 del nombre % 4 == 0; la lista y sus hashes se
         # versionan en el registro de la tesis). Solo en entrenamiento: val y train_val no cambian. Se filtra ANTES del
@@ -568,16 +642,20 @@ class BaseDataset(Dataset):
         ruta = self.config.get('claves_permitidas', None)
         if ruta and not self.is_validation:
             lista = json.load(open(ruta))
-            permitidas = set(lista['claves'])
-            faltan = permitidas - set(claves)
-            if faltan:
-                raise ValueError(f"[e2] {len(faltan)} claves de {ruta} no estan en la cache: la lista no es de esta cache")
-            claves = [k for k in claves if k in permitidas]
-            md5 = hashlib.md5("\n".join(claves).encode("utf-8")).hexdigest()
-            if md5 != lista.get('md5_claves'):
-                raise ValueError(f"[e2] el md5 de las claves filtradas ({md5}) no es el de {ruta} ({lista.get('md5_claves')})")
-            print(f"[e2] filtro de escenas: {len(claves)} de {len(file_list)} muestras ({lista.get('n_escenas')} escenas), "
-                  f"md5 {md5}", flush=True)
+            # TESIS: emparejar E2 por escenario y objetivo, no por trabajador.
+            if self.config.get('causal_history', False):
+                claves = sorted(self._causal_subset(file_list, lista))
+            else:
+                permitidas = set(lista['claves'])
+                faltan = permitidas - set(claves)
+                if faltan:
+                    raise ValueError(f"[e2] {len(faltan)} claves de {ruta} no estan en la cache: la lista no es de esta cache")
+                claves = [k for k in claves if k in permitidas]
+                md5 = hashlib.md5("\n".join(claves).encode("utf-8")).hexdigest()
+                if md5 != lista.get('md5_claves'):
+                    raise ValueError(f"[e2] el md5 de las claves filtradas ({md5}) no es el de {ruta} ({lista.get('md5_claves')})")
+                print(f"[e2] filtro de escenas: {len(claves)} de {len(file_list)} muestras ({lista.get('n_escenas')} escenas), "
+                      f"md5 {md5}", flush=True)
         rng = np.random.RandomState(int(self.config.get('data_subset_seed', 0)))
         rng.shuffle(claves)
         if not self.is_validation:
@@ -621,18 +699,21 @@ class BaseDataset(Dataset):
         object_heading_embedding[:, :, :, 1] = np.cos(obj_trajs[:, :, :, 6])
 
         vel = obj_trajs[:, :, :, 7:9]
-        vel_pre = np.roll(vel, shift=1, axis=2)
-        acce = (vel - vel_pre) / 0.1
-        acce[:, :, 0, :] = acce[:, :, 1, :]
+        # TESIS: conservar exactamente la aritmética histórica cuando se desactiva.
+        if self.config.get('causal_history', False):
+            acce = causal_history.acceleration(obj_trajs)
+        else:
+            vel_pre = np.roll(vel, shift=1, axis=2)
+            acce = (vel - vel_pre) / 0.1
+            acce[:, :, 0, :] = acce[:, :, 1, :]
 
-        obj_trajs_data = np.concatenate([
-            obj_trajs[:, :, :, 0:6],
-            object_onehot_mask,
-            object_time_embedding,
-            object_heading_embedding,
-            obj_trajs[:, :, :, 7:9],
-            acce,
-        ], axis=-1)
+        # TESIS: mismo orden y anchura para los índices negativos del preencoder.
+        # Aplazar las máscaras para conservar intactas las posiciones auxiliares.
+        parts = dict(xy=obj_trajs[..., :2], z_axis=obj_trajs[..., 2:3],
+                     size=obj_trajs[..., 3:6], roles=object_onehot_mask,
+                     time=object_time_embedding, heading=object_heading_embedding,
+                     velocity=vel, acceleration=acce)
+        obj_trajs_data = np.concatenate(list(parts.values()), axis=-1)
 
         obj_trajs_mask = obj_trajs[:, :, :, -1]
         obj_trajs_data[obj_trajs_mask == 0] = 0
@@ -679,6 +760,10 @@ class BaseDataset(Dataset):
         object_dist_to_center = np.linalg.norm(obj_trajs_data[:, :, -1, 0:2], axis=-1)
 
         object_dist_to_center[obj_trajs_mask[..., -1] == 0] = 1e10
+        # TESIS: garantizar objetivo primero incluso con posiciones coincidentes.
+        if self.config.get('causal_history', False):
+            current = np.cumsum(valid_past_mask)[track_index_to_predict] - 1
+            object_dist_to_center[np.arange(num_center_objects), current] = -1
         topk_idxs = np.argsort(object_dist_to_center, axis=-1)[:, :max_num_agents]
         
         if self.config['only_train_on_ego']:
@@ -725,6 +810,10 @@ class BaseDataset(Dataset):
                                         ((0, 0), (0, max_num_agents - obj_trajs_future_state.shape[1]), (0, 0), (0, 0)))
         obj_trajs_future_mask = np.pad(obj_trajs_future_mask,
                                        ((0, 0), (0, max_num_agents - obj_trajs_future_mask.shape[1]), (0, 0)))
+
+        # TESIS: enmascarar los bloques reales, sin desplazar los canales temporales.
+        if self.config.get('causal_history', False):
+            causal_history.mask_attributes(obj_trajs_data, parts, self.config['masked_attributes'])
 
         return (obj_trajs_data, obj_trajs_mask.astype(bool), obj_trajs_pos, obj_trajs_last_pos,
                 obj_trajs_future_state, obj_trajs_future_mask, center_gt_trajs, center_gt_trajs_mask,

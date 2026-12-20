@@ -1,0 +1,17 @@
+# TESIS: heredar E2 congelado y sus 120000 vóxeles. Separar ambas cachés
+# y los dos nombres para no confundir resultados con velocidad anticipada.
+defaults:
+  - bevtraj_e2_C
+  - _self_
+
+exp_name: causal_Arec_s5
+MODEL:
+    exp_name: causal_Arec_s5
+    SENSOR_ENCODER:
+        weight_path: pretraining_ckpt/a_rec_s5.pth
+TRAIN_DATASET:
+    TRAJ_DATASET:
+        causal_history: true
+VAL_DATASET:
+    TRAJ_DATASET:
+        causal_history: true
