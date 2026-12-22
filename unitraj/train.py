@@ -116,9 +116,18 @@ def train(cfg):
     # epocas es lo estandar; se aplica igual a todos los brazos y se declara. Con la
     # estrategia DDP, Lightning lo convierte en un DistributedSampler con shuffle que se
     # rebaraja en cada epoca con la semilla.
+    # TESIS (M2, 22/12/2026): `calendario` fija la secuencia de muestras de cada época (población por el pasado, con cuotas).
+    calendario = None
+    if cfg.method.get('calendario', None):
+        from datasets.calendario import CalendarioSampler, CompruebaCalendario
+        calendario = CalendarioSampler(train_set, cfg.method.calendario, int(cfg.seed))
+        call_backs.append(CompruebaCalendario(calendario))
+        print(f"[calendario] {cfg.method.calendario}: semilla {cfg.seed}, {len(calendario.filas)} épocas de {len(calendario)} "
+              f"muestras, {len(train_set)} muestras distintas en la caché", flush=True)
     train_loader = DataLoader(
         train_set, batch_size=train_batch_size, num_workers=cfg.load_num_workers, drop_last=False,
-        shuffle=cfg.method.get('shuffle_train', True), collate_fn=train_set.collate_fn)
+        shuffle=cfg.method.get('shuffle_train', True) if calendario is None else False, sampler=calendario,
+        collate_fn=train_set.collate_fn)
 
     val_loader = DataLoader(
         val_set, batch_size=eval_batch_size, num_workers=cfg.load_num_workers, shuffle=False, drop_last=False,

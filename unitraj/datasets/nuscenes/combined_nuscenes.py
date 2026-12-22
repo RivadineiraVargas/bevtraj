@@ -32,6 +32,9 @@ class CombinedNuScenes(Dataset):
         sensor_data = self.sensor_dataset.__getitem__(sample_idx)
         post_sensor_idx = sensor_data['data_samples'].sample_idx
         
+        # TESIS (M2): con un calendario fijo, una muestra sustituida al azar cambiaría la población sin dejar rastro.
+        if sample_idx != post_sensor_idx and self.config.TRAJ_DATASET.get('poblacion', None):
+            raise RuntimeError(f"nube {post_sensor_idx} en lugar de {sample_idx} para {traj_data['scenario_id']}")
         if sample_idx != post_sensor_idx:
             post_traj_idx = self._rand_another()
             traj_data, sensor_data = self.__getitem__(post_traj_idx)

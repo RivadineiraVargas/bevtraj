@@ -39,7 +39,21 @@ class BaseDataset(Dataset):
             raise ValueError(f'causal_history_mode inválido: {mode!r}')
         return mode
 
+    def _coverage_window(self):
+        # TESIS (M2, 22/12/2026; la idea y el recorte son de la prueba de cobertura del 21/12): el filtro histórico cuenta
+        # también las posiciones FUTURAS del objetivo dentro del BEV, es decir, admite muestras según lo que harán después.
+        # 'observed' cuenta solo la historia. Por defecto, lo de siempre.
+        window = self.config.get('target_bev_coverage_window', 'full')
+        if window not in ('full', 'observed'):
+            raise ValueError(f'target_bev_coverage_window inválido: {window!r}')
+        if window == 'observed' and not self.config.get('causal_history', False):
+            raise ValueError('target_bev_coverage_window=observed exige causal_history')
+        return window
+
     def _history_cache_path(self, data_path):
+        # TESIS (M2): sin esto, una población nueva con causal_history apagado abría la caché vieja, con velocidad anticipada.
+        if self._coverage_window() != 'observed' and self.config.get('poblacion', None):
+            raise ValueError('poblacion exige target_bev_coverage_window=observed y causal_history')
         path = os.path.join(data_path, f'cache_{self.config.model_name}')
         # TESIS: una caché anticipada parece válida por su forma. Separar también
         # máscaras y parámetros de selección que cambian los ejemplos guardados.
@@ -74,6 +88,11 @@ class BaseDataset(Dataset):
         for cnt, data_path in enumerate(self.data_path):
             dataset_name = data_path.split('/')[-1]
             self.cache_path = self._history_cache_path(data_path)
+
+            # TESIS (M2): esta caché la escribe tools/m2_materializa.py con otra regla de objetivos. Si falta, load_data
+            # construiría en silencio la de la lista oficial, con el nombre de la nueva.
+            if self.config.get('poblacion', None) and not os.path.isfile(os.path.join(self.cache_path, 'file_list.pkl')):
+                raise FileNotFoundError(f"población {self.config['poblacion']}: falta la caché {self.cache_path}")
 
             data_usage_this_dataset = self.config['max_data_num'][cnt]
             data_usage_this_dataset = int(data_usage_this_dataset / self.data_chunk_size)
@@ -1406,6 +1425,8 @@ class BaseDataset(Dataset):
         object_types = data['track_infos']['object_type']
         current_idx = data['current_time_index']
         sdc_track_idx = data['sdc_track_index']
+        if self._coverage_window() == 'observed':
+            trajs = trajs[:, :current_idx + 1]   # TESIS: antes de contar, para numerador y denominador
 
         target_bev_range = self.config.get('target_bev_range', 35.0)
         if isinstance(target_bev_range, (list, tuple)):

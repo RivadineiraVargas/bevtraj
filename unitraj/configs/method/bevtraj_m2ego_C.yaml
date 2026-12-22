@@ -1,0 +1,9 @@
+# TESIS (M2, 22/12/2026): receta «solo el propio coche». Igual que bevtraj_m2_C y con su misma caché; solo cambia el calendario.
+defaults:
+  - bevtraj_m2_C
+  - _self_
+
+exp_name: m2ego_C_s${seed}
+calendario: data/nuscenes/m2ego_v1.json
+MODEL:
+    exp_name: m2ego_C_s${seed}

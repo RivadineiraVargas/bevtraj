@@ -1,0 +1,16 @@
+# TESIS (M2, 22/12/2026; receta «mezcla»): bevtraj_causalmin_Arec_s3 (E2 congelado, historias causales) con OTRA
+# población de entrenamiento: vehículos elegidos solo por el pasado (con quietos) y el propio coche. El control de train_val y
+# todo lo demás no cambian, para comparar las curvas con causalmin.
+defaults:
+  - bevtraj_causalmin_Arec_s3
+  - _self_
+
+exp_name: m2_Arec_s3
+calendario: data/nuscenes/m2_v1.json
+MODEL:
+    exp_name: m2_Arec_s3
+TRAIN_DATASET:
+    TRAJ_DATASET:
+        poblacion: m2_v1
+        target_bev_coverage_window: observed
+        claves_permitidas: null   # la población la fija el calendario, no la lista de E2
